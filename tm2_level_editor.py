@@ -763,6 +763,8 @@ def marker(col, name, p, kind):
 
 def disc_files(path, paths):
     """Read requested ISO9660 extents in memory from a raw Mode 2 data track."""
+    if not os.path.isfile(path):
+        raise ValueError("Disc image not found. Set PS1 Track 01 in the Drive sidebar to your PlayStation disc's Track 01 .bin file.")
     with open(path, "rb") as track:
 
         def extent(first, size):

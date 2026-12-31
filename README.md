@@ -1,8 +1,8 @@
 # TM2 Level Editor for Blender 5.2
 
-Edit a Twisted Metal 2 arena in Blender, press **F8**, and play it in the real game with its own physics, weapons and opponents.
+Edit a Twisted Metal 2 arena in Blender, press **F8**, and play it on your PC through OpenTM2, with the game's own physics, weapons and opponents. **You need the PlayStation (PS1) disc. The 1997 PC version alone won't work.**
 
-You need Blender 5.2, your own Twisted Metal 2 (USA) disc image, and [OpenTM2](https://github.com/Tokatta007/OpenTM2) with its first-run setup finished. No game files are included.
+You need Windows, Blender 5.2, a disc image of your own **PlayStation** Twisted Metal 2 (USA) as `.cue` and `.bin` files, and [OpenTM2](https://github.com/Tokatta007/OpenTM2) with its first-run setup finished. No game files are included.
 
 ## Set up OpenTM2
 

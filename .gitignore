@@ -1,0 +1,7 @@
+.local/
+__pycache__/
+*.blend*
+*.zip
+
+dist/
+*.tm2r

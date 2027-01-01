@@ -134,7 +134,8 @@ def edit(s):
 def round_trip(s, name):
     path = sent / (name + ad.SHARE_EXT)
     want = export(s)
-    skipped = ad.share_level(s, path)
+    assert bpy.ops.arena.share(filepath=str(path)) == {"FINISHED"}  # the button
+    skipped = ad.skipped_objects(s)
     d = json.loads(path.read_text("utf8"))
     forget()
     got = receive(path)

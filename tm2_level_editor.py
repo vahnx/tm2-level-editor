@@ -6,12 +6,13 @@ bl_info = {
     "category": "3D View",
     "location": "3D View > N > Drive",
 }
-import bpy, json, math, os, sys, time, struct, tempfile, shutil, subprocess, configparser, hashlib
+import base64, bpy, json, math, os, sys, time, struct, tempfile, shutil, subprocess, configparser, hashlib
 from pathlib import Path
 from mathutils import Vector, Matrix
 from mathutils.bvhtree import BVHTree
 from math import sin, cos
 from bpy.props import StringProperty, IntProperty, EnumProperty
+from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 if __package__:
     from . import native_bridge as native, textures
@@ -1070,6 +1071,10 @@ def texture_view(sp):
     sp.shading.background_color = (0.045, 0.026, 0.007)
 
 
+def piece_center(points):
+    return sum(points, Vector()) / len(points)
+
+
 def load_level(s, key):
     title = native.LEVELS[key][0]
     data, tms, pts = disc_files(
@@ -1093,7 +1098,7 @@ def load_level(s, key):
     road.diffuse_color = (0.16, 0.17, 0.19, 1)
     for i, (a, b, c, d) in enumerate(parts):
         points = verts[a:b]
-        center = sum(points, Vector()) / len(points)
+        center = piece_center(points)
         terrain = mesh(
             f"{'Freeway' if key == 'LA' else title} {i:03}",
             [p - center for p in points],
@@ -1717,7 +1722,7 @@ class AD_Rename(bpy.types.Operator):
 
     def execute(self, ctx):
         s, old = ctx.scene, title_of(ctx.scene)
-        new = "".join(c for c in self.title if c.isalnum() or c in " '-_()").strip()[:48]
+        new = clean_name(self.title)
         try:
             if not new:
                 raise ValueError("Type a name")
@@ -1732,6 +1737,589 @@ class AD_Rename(bpy.types.Operator):
         except Exception as exc:
             self.report({"ERROR"}, str(exc))
             return {"CANCELLED"}
+        return {"FINISHED"}
+
+
+# ---- sharing. A shared level holds only what differs from the original, never the level itself:
+# the recipient rebuilds it from their own disc. The files come from strangers, so they are plain
+# JSON, every value is checked, and nothing in them is run or used as a path.
+SHARE_EXT = ".tm2level"
+SHARE_FORMAT = "tm2-shared-level"
+SHARE_LIMIT = 32 * 1024 * 1024  # bytes
+EDITOR_KEYS = ("ad_base", "ad_prop", "ad_node", "ad_pickup", "ad_item", "ad_tele", "ad_warp", "ad_ignore")
+RESERVED = {"con", "prn", "aux", "nul", *(f"{port}{n}" for port in ("com", "lpt") for n in range(10))}
+FAR = 1000.0  # no number in a level gets near this
+
+
+def clean_name(text):
+    """A level name that is safe as a file name."""
+    return "".join(c for c in text if c.isalnum() or c in " '-_()").strip()[:48].strip()
+
+
+def disc_digest(s, key):
+    """Tells one disc's copy of a level from another's."""
+    files = disc_files(bpy.path.abspath(s.ad_disc), native.level_paths(key))
+    return hashlib.sha256(b"".join(hashlib.sha256(f).digest() for f in files)).hexdigest()
+
+
+def minus(a, b):
+    """Differences of Blender's 32-bit values, kept in full so adding them back is exact."""
+    return [float(x) - float(y) for x, y in zip(a, b)]
+
+
+def plus(a, b):
+    return Vector([float(x) + y for x, y in zip(a, b)])
+
+
+def plain(ob):
+    """Whether location, rotation and scale alone place this object."""
+    return (
+        not ob.parent
+        and not ob.constraints
+        and ob.rotation_mode == "XYZ"
+        and not any(ob.delta_location)
+        and not any(ob.delta_rotation_euler)
+        and tuple(ob.delta_scale) == (1, 1, 1)
+    )
+
+
+def skipped_objects(s):
+    """What was added in Blender that neither the game nor a shared level carries."""
+    return sorted(o.name for o in s.objects if not any(k in o for k in EDITOR_KEYS))
+
+
+def shared_changes(s):
+    """Everything about an edited level that differs from the disc's original, as plain data."""
+    import numpy as np
+
+    if not s.get("ad_la"):
+        raise ValueError("Only levels from your disc can be shared")
+    bpy.context.view_layer.update()
+    with tempfile.TemporaryDirectory() as work:
+        prepare_native(s, Path(work))  # only a level that can be played is worth sharing
+    key = s.get("ad_level", "LA")
+    data, pts = disc_files(bpy.path.abspath(s.ad_disc), native.level_paths(key)[:3:2])
+    parts, binding = [], {"pieces": [], "pickups": [], "faces": []}
+    verts, _, picks = model(data, parts, bindings=binding)
+    paints, known, used = textures.paints(s), {}, []
+    cat = textures.catalog(s) if paints or textures.replaced(s) else None
+
+    def texture_of(entry):
+        """Where in the level's texture memory a paint or picture is, and the grid's texture there."""
+        swatch = cat["swatches"].get(textures.texture_id(entry["page"], entry["clut"], entry["rect"]))
+        if (entry["page"], entry["clut"]) not in cat["palettes"]:
+            raise ValueError("A painted texture is not from this level. Paint it again.")
+        return {n: entry[n] for n in ("page", "clut", "rect")}, swatch
+
+    def paint_of(value):
+        """Which of the file's paints a face wears."""
+        if value not in known:
+            paint = paints[value]
+            where, swatch = texture_of(paint)
+            entry = dict(where, rot=paint["rot"], flip=paint["flip"], size=paint["size"])
+            if not swatch or paint["tint"] != swatch["tint"]:
+                entry["tint"] = paint["tint"]  # a brightness of its own, not the grid's
+            known[value] = len(used)
+            used.append(entry)
+        return known[value]
+
+    terrain = []
+    for ob in sorted((o for o in s.objects if o.get("ad_base")), key=lambda o: o["ad_piece"]):
+        k = ob["ad_piece"]
+        a, b = parts[k][:2]
+        center = piece_center(verts[a:b])
+        change = {"piece": k}
+        if plain(ob):
+            move = minus(ob.location, center)
+            if any(abs(x) > 1e-5 for x in move):
+                change["move"] = move
+            if any(ob.rotation_euler):
+                change["turn"] = list(ob.rotation_euler)
+            if tuple(ob.scale) != (1, 1, 1):
+                change["size"] = list(ob.scale)
+            points = [v.co for v in ob.data.vertices]
+        else:
+            placed = world(ob)
+            points = [placed @ v.co - center for v in ob.data.vertices]
+        now = np.array(points, np.float32).astype(np.float64)
+        was = np.array([verts[j] - center for j in range(a, b)], np.float32).astype(np.float64)
+        moved = now - was
+        rows = [[int(j), *moved[j].tolist()] for j in np.flatnonzero((np.abs(moved) > 1e-5).any(axis=1))]
+        if rows:
+            change["verts"] = rows
+        faces = [[i, paint_of(str(v))] for i, v in enumerate(textures.face_values(ob)) if str(v) in paints]
+        if faces:
+            change["paint"] = faces
+        if len(change) > 1:
+            terrain.append(change)
+
+    route = []
+    for ob in sorted((o for o in s.objects if "ad_node" in o), key=lambda o: o["ad_node"]):
+        spot = native.xyz(world(ob).translation)
+        if spot != struct.unpack_from("<iih", pts, ob["ad_node"] * 24):
+            route.append([ob["ad_node"], *spot])
+
+    kept, added = item_objects(s, picks)
+    moved_items = [
+        [k, *minus(world(ob).translation, picks[k][1])]
+        for k, ob in sorted(kept.items())
+        if (world(ob).translation - picks[k][1]).length >= 0.004
+    ]
+    added_items = [[k, *world(ob).translation] for k, ob in added]
+
+    teleporter_rows = []
+    for line in arena_lines(s, key):
+        name, _, value = line.partition(" = ")
+        if name.startswith("tele"):
+            teleporter_rows.append([int(v) for v in value.split(",")])
+
+    warps = []
+    for name, v in sorted(disc_warps(key).items()):
+        for end in (0, 1):
+            ob = next((o for o in s.objects if o.get("ad_warp") == name and o["ad_end"] == end), None)
+            if ob is None:
+                if s.get("ad_warps"):
+                    warps.append([name, end, None])
+            else:
+                spot = native.xyz(world(ob).translation)
+                if list(spot) != v[3 * end : 3 * end + 3]:
+                    warps.append([name, end, list(spot)])
+
+    props = []
+    sides = [frozenset(f) for f in native.PROP_FACES]
+    for ob in s.objects:
+        if not ob.get("ad_prop"):
+            continue
+        if plain(ob):
+            prop = dict(at=list(ob.location), turn=list(ob.rotation_euler), size=list(ob.scale),
+                        verts=[list(v.co) for v in ob.data.vertices])
+        else:
+            placed = world(ob)
+            prop = dict(at=[0, 0, 0], turn=[0, 0, 0], size=[1, 1, 1],
+                        verts=[list(placed @ v.co) for v in ob.data.vertices])
+        prop["kind"] = ob["ad_prop"]
+        faces = [
+            [sides.index(frozenset(poly.vertices)), paint_of(str(v))]
+            for poly, v in zip(ob.data.polygons, textures.face_values(ob))
+            if str(v) in paints and frozenset(poly.vertices) in sides
+        ]
+        if faces:
+            prop["paint"] = faces
+        props.append(prop)
+
+    pictures = []
+    for entry in textures.replaced(s):
+        img = bpy.data.images.get(entry["image"])
+        if not img:
+            raise ValueError(f"Imported picture is missing: {entry['image']}")
+        a, b, c, d = entry["rect"]
+        pixels = textures.picture_of(img, c - a + 1, d - b + 1)
+        raw = np.clip(pixels * 255 + 0.5, 0, 255).astype(np.uint8).tobytes()
+        pictures.append(dict(texture_of(entry)[0], own=int(entry["own"]), pixels=base64.b64encode(raw).decode("ascii")))
+
+    car_place = None
+    b = s.ad_car
+    if b:
+        spot, yaw = tuple(b.location), b.rotation_euler.z
+        if (b.location - Vector(s["ad_spawn"])).length > 1e-4 or abs(yaw - start_yaw(s)) > 1e-4:
+            car_place = dict(at=list(spot), turn=yaw)
+
+    return dict(
+        format=SHARE_FORMAT, version=1, level=key, disc=disc_digest(s, key),
+        name=title_of(s) or "My " + native.LEVELS[key][0], car=car_place,
+        terrain=terrain, route=route, moved_items=moved_items, added_items=added_items,
+        teleporters=teleporter_rows, warps=warps, props=props, paints=used, pictures=pictures,
+    )
+
+
+def share_level(s, path):
+    """Write the shared file. Returns the names of the objects it leaves out."""
+    text = json.dumps(shared_changes(s), separators=(",", ":"), allow_nan=False).encode("utf8")
+    if len(text) > SHARE_LIMIT:
+        raise ValueError("Too large to share. Undo some imported pictures.")
+    parse_shared(text)  # never write a file that could not be opened
+    fresh = Path(str(path) + ".saving")
+    fresh.write_bytes(text)
+    os.replace(fresh, path)
+    return skipped_objects(s)
+
+
+def parse_shared(raw):
+    """Check everything about a shared file that can be checked without the disc."""
+
+    def need(ok):
+        if not ok:
+            raise ValueError("This is not a shared level the editor can open, or it is damaged")
+
+    def whole(x, low, high):
+        need(type(x) is int and low <= x <= high)
+
+    def number(x, limit=FAR):
+        need(type(x) in (int, float) and -limit <= x <= limit)  # also refuses NaN and infinity
+
+    def rows(x, most, length=None):
+        need(type(x) is list and len(x) <= most)
+        if length is not None:
+            need(all(type(r) is list and len(r) == length for r in x))
+        return x
+
+    def vector(x, length=3):
+        need(type(x) is list and len(x) == length)
+        for n in x:
+            number(n)
+
+    def record(x, required, optional=()):
+        need(type(x) is dict and set(required) <= set(x) <= set(required) | set(optional))
+
+    def indexed(x, most, length, high):
+        """Rows that each start with their own index."""
+        rows(x, most, length)
+        for r in x:
+            whole(r[0], 0, high)
+        need(len({r[0] for r in x}) == len(x))
+
+    def game(values):
+        for n in values:
+            whole(n, -32767, 32767)
+
+    def texture(x):
+        whole(x["page"], 0, 0xFFFF)
+        whole(x["clut"], 0, 0xFFFF)
+        need(type(x["rect"]) is list and len(x["rect"]) == 4)
+        for n in x["rect"]:
+            whole(n, 0, 255)
+        left, top, right, bottom = x["rect"]
+        need(left <= right and top <= bottom)
+
+    need(len(raw) <= SHARE_LIMIT)
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        need(False)
+    need(type(d) is dict and d.get("format") == SHARE_FORMAT)
+    if d.get("version") != 1:
+        raise ValueError("This shared level needs a newer TM2 Level Editor")
+    record(d, ("format", "version", "level", "disc", "name", "car", "terrain", "route", "moved_items",
+               "added_items", "teleporters", "warps", "props", "paints", "pictures"))
+    need(type(d["level"]) is str and d["level"] in native.LEVELS)
+    need(type(d["disc"]) is str and len(d["disc"]) == 64)
+    need(type(d["name"]) is str and len(d["name"]) <= 200)
+    if d["car"] is not None:
+        record(d["car"], ("at", "turn"))
+        vector(d["car"]["at"])
+        number(d["car"]["turn"])
+
+    for x in rows(d["paints"], 4096):
+        record(x, ("page", "clut", "rect", "rot", "flip", "size"), ("tint",))
+        texture(x)
+        whole(x["rot"], 0, 3)
+        whole(x["flip"], 0, 1)
+        vector(x["size"], 2)
+        need(min(x["size"]) > 0)
+        if "tint" in x:
+            need(type(x["tint"]) is list and len(x["tint"]) == 3)
+            for n in x["tint"]:
+                whole(n, 0, 255)
+
+    def faces(x, most):
+        indexed(x, most, 2, most - 1)
+        for r in x:
+            whole(r[1], 0, len(d["paints"]) - 1)
+
+    pieces = set()
+    for x in rows(d["terrain"], 20000):
+        record(x, ("piece",), ("move", "turn", "size", "verts", "paint"))
+        whole(x["piece"], 0, 19999)
+        need(x["piece"] not in pieces)
+        pieces.add(x["piece"])
+        for name in ("move", "turn", "size"):
+            if name in x:
+                vector(x[name])
+        indexed(x.get("verts", []), 20000, 4, 19999)
+        for r in x.get("verts", []):
+            vector(r[1:])
+        faces(x.get("paint", []), 20000)
+    indexed(d["route"], 140, 4, 139)
+    for r in d["route"]:
+        game(r[1:])
+    indexed(d["moved_items"], native.ITEM_LIMIT, 4, native.ITEM_LIMIT - 1)
+    for r in rows(d["added_items"], native.ITEM_LIMIT, 4):
+        whole(r[0], 0, native.ITEM_LIMIT - 1)
+    for r in d["moved_items"] + d["added_items"]:
+        vector(r[1:])
+    for r in rows(d["teleporters"], native.TELEPORTERS, 8):
+        game(r[:3] + r[4:7])
+        whole(r[3], 60, 3000)
+        whole(r[7], 0, 359)
+    for r in rows(d["warps"], 6, 3):
+        need(type(r[0]) is str and r[0] in native.PADS)
+        whole(r[1], 0, 1)
+        if r[2] is not None:
+            need(type(r[2]) is list and len(r[2]) == 3)
+            game(r[2])
+    need(len({(r[0], r[1]) for r in d["warps"]}) == len(d["warps"]))
+    for x in rows(d["props"], 255):
+        record(x, ("kind", "at", "turn", "size", "verts"), ("paint",))
+        need(x["kind"] in ("WALL", "RAMP"))
+        for name in ("at", "turn", "size"):
+            vector(x[name])
+        for v in rows(x["verts"], 8):
+            vector(v)
+        need(len(x["verts"]) == 8)
+        faces(x.get("paint", []), 6)
+    for x in rows(d["pictures"], 1024):
+        record(x, ("page", "clut", "rect", "own", "pixels"))
+        texture(x)
+        whole(x["own"], 0, 1)
+        need(type(x["pixels"]) is str and len(x["pixels"]) <= 4 * (256 * 256 * 4 + 2) // 3)
+    need(len({(x["page"], x["clut"], *x["rect"]) for x in d["pictures"]}) == len(d["pictures"]))
+    return d
+
+
+def apply_shared(s, d):
+    """Make a freshly loaded original match the shared file. Anything that does not fit is refused."""
+    import numpy as np
+
+    def fits(ok):
+        if not ok:
+            raise ValueError("This shared level does not fit the original on your disc. It may be damaged.")
+
+    key = d["level"]
+    data = disc_files(bpy.path.abspath(s.ad_disc), native.level_paths(key)[:1])[0]
+    parts = []
+    verts, _, picks = model(data, parts)
+    objects = list(s.objects)
+    pieces = {o["ad_piece"]: o for o in objects if o.get("ad_base")}
+    cat = textures.catalog(s) if d["paints"] or d["pictures"] else None
+
+    def texture(x):
+        """The texture memory a paint or picture names, and the grid's texture there."""
+        fits((x["page"], x["clut"]) in cat["palettes"])
+        swatch = cat["swatches"].get(textures.texture_id(x["page"], x["clut"], x["rect"]))
+        return {n: x[n] for n in ("page", "clut", "rect")}, swatch
+
+    entries = []
+    for x in d["pictures"]:
+        where = texture(x)[0]
+        a, b, c, e = x["rect"]
+        width, height = c - a + 1, e - b + 1
+        try:
+            raw = base64.b64decode(x["pixels"], validate=True)
+        except ValueError:
+            raw = b""
+        fits(len(raw) == width * height * 4)
+        pixels = np.frombuffer(raw, np.uint8).reshape(height, width, 4).astype(np.float32) / 255
+        name = textures.texture_id(x["page"], x["clut"], x["rect"])
+        img = textures.image_from(f"AD import {name} {os.urandom(4).hex()}", pixels)
+        img.pack()
+        img.use_fake_user = True
+        entries.append(dict(where, own=bool(x["own"]), image=img.name))
+    s["ad_replaced"] = json.dumps(entries)
+
+    idents, known = [], {}
+    for x in d["paints"]:
+        where, swatch = texture(x)
+        fits("tint" in x or swatch is not None)
+        paint = dict(where, rot=x["rot"], flip=x["flip"], size=x["size"], tint=x.get("tint") or swatch["tint"])
+        text = json.dumps(paint, sort_keys=True)
+        ident = int(hashlib.sha256(text.encode()).hexdigest()[:7], 16) or 1
+        known[str(ident)] = paint
+        idents.append(ident)
+    if known:
+        s["ad_paints"] = json.dumps(known)
+
+    for x in d["terrain"]:
+        fits(x["piece"] in pieces)
+        ob = pieces[x["piece"]]
+        a, b = parts[x["piece"]][:2]
+        center = piece_center(verts[a:b])
+        if "move" in x:
+            ob.location = plus(center, x["move"])
+        if "turn" in x:
+            ob.rotation_euler = x["turn"]
+        if "size" in x:
+            ob.scale = x["size"]
+        for j, *moved in x.get("verts", []):
+            fits(j < len(ob.data.vertices))
+            ob.data.vertices[j].co = plus(verts[a + j] - center, moved)
+        ob.data.update()
+
+    nodes = {o["ad_node"]: o for o in objects if "ad_node" in o}
+    for i, *spot in d["route"]:
+        fits(i in nodes)
+        nodes[i].location = Vector(spot) / SCALE
+
+    markers = {o["ad_pickup"]: o for o in objects if "ad_pickup" in o}
+    for k, *moved in d["moved_items"]:
+        fits(k in markers)
+        markers[k].location = plus(picks[k][1], moved)
+    guides = guide_collection(s)
+    for k, *spot in d["added_items"]:
+        fits(k < len(picks))
+        ident = picks[k][0]
+        ob = marker(guides, item_name(ident), Vector(spot), "Pickup")
+        if k == next(i for i, p in enumerate(picks) if p[0] == ident):
+            ob["ad_item"] = ident
+        else:
+            ob["ad_pickup"] = k
+
+    for n, (*into, radius, x, y, z, heading) in enumerate(d["teleporters"], 1):
+        a = marker(guides, f"Teleporter {n} entrance", Vector(into) / SCALE, "Warp")
+        a.empty_display_type, a.empty_display_size = "SPHERE", 2.5
+        a.scale = (radius / SCALE / 2.5,) * 3
+        b = marker(guides, f"Teleporter {n} exit", Vector((x, y, z)) / SCALE, "Warp")
+        b.empty_display_type, b.empty_display_size = "ARROWS", 3
+        b.rotation_euler.z = -math.radians(heading)
+        a["ad_tele"] = b["ad_tele"] = n
+        a["ad_end"], b["ad_end"] = 0, 1
+
+    for name, end, spot in d["warps"]:
+        ob = next((o for o in objects if o.get("ad_warp") == name and o["ad_end"] == end), None)
+        fits(ob is not None)
+        if spot is None:
+            objects.remove(ob)
+            bpy.data.objects.remove(ob)
+        else:
+            ob.location = Vector(spot) / SCALE
+
+    props = []
+    for x in d["props"]:
+        ramp = x["kind"] == "RAMP"
+        ob = box("Ramp" if ramp else "Barrier", (0, 0, 0), (1, 1, 1), s.collection,
+                 "Jump" if ramp else "Concrete", ramp)
+        ob["ad_prop"] = x["kind"]
+        ob.location, ob.rotation_euler, ob.scale = x["at"], x["turn"], x["size"]
+        for v, co in zip(ob.data.vertices, x["verts"]):
+            v.co = co
+        ob.data.update()
+        props.append((ob, x))
+
+    bpy.context.view_layer.update()  # paint lies according to where things now are
+    refresh_preview(s)
+    if idents:
+        vram = textures.vram_of(s, textures.disc(s)[1])
+        sides = [frozenset(f) for f in native.PROP_FACES]
+        jobs = [(pieces[x["piece"]], x.get("paint", [])) for x in d["terrain"]]
+        for ob, x in props:
+            order = {frozenset(p.vertices): p.index for p in ob.data.polygons}
+            jobs.append((ob, [[order[sides[i]], n] for i, n in x.get("paint", [])]))
+        for ob, faces in jobs:
+            wanted = {}
+            for i, n in faces:
+                fits(i < len(ob.data.polygons))
+                wanted.setdefault(idents[n], []).append(i)
+            for ident, chosen in wanted.items():
+                textures.apply(s, ob, chosen, ident, vram)
+
+    if d["car"]:
+        s.ad_car.location = d["car"]["at"]
+        s.ad_car.rotation_euler = (0, 0, d["car"]["turn"])
+
+
+def shared_title(name, level):
+    """A name for a level someone else made that cannot land on one already here."""
+    base = clean_name(name)
+    if not base or base.lower() in RESERVED:
+        base = "Shared " + native.LEVELS[level][0]
+    folder = levels_folder()
+    taken = {t.casefold() for t in my_levels()} | {title_of(x).casefold() for x in bpy.data.scenes}
+    title, n = base, 1
+    while title.casefold() in taken or any((folder / (title + e)).exists() for e in (".blend", ".blend1")):
+        n += 1
+        title = f"{base} {n}"
+    return title
+
+
+def open_shared(path, old):
+    """Rebuild a shared level from this computer's disc as a new entry in My levels."""
+    with open(path, "rb") as f:
+        d = parse_shared(f.read(SHARE_LIMIT + 1))
+    window = bpy.context.window
+    images = set(bpy.data.images)
+    s = bpy.data.scenes.new(native.LEVELS[d["level"]][0])
+    try:
+        for name in ("ad_disc", "ad_driver", "ad_ai", "ad_music", "ad_sfx"):
+            setattr(s, name, getattr(old, name))
+        s.ad_disc = s.ad_disc or DISC
+        window.scene = s
+        if disc_digest(s, d["level"]) != d["disc"]:
+            raise ValueError("This level was made from a different copy of the game than your disc")
+        load_level(s, d["level"])
+        b = car(s)
+        b.location = s["ad_spawn"]
+        b.rotation_euler = (0, 0, start_yaw(s))
+        apply_shared(s, d)
+        bpy.context.view_layer.update()
+        with tempfile.TemporaryDirectory() as work:
+            prepare_native(s, Path(work))  # refuse it now rather than at F8
+        _titles[s.session_uid] = s["ad_title"] = shared_title(d["name"], d["level"])
+        keep(s, True)
+    except Exception:
+        window.scene = old
+        _titles.pop(s.session_uid, None)
+        _saved.pop(s.session_uid, None)
+        bpy.data.scenes.remove(s)
+        for img in set(bpy.data.images) - images:
+            if img.name.startswith("AD import"):
+                bpy.data.images.remove(img)
+        raise
+    return s
+
+
+class AD_Share(bpy.types.Operator, ExportHelper):
+    bl_idname = "arena.share"
+    bl_label = "Share level"
+    bl_description = "Save a small file of your changes. Others open it with their own disc"
+    filename_ext = SHARE_EXT
+    filter_glob: StringProperty(default="*" + SHARE_EXT, options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, ctx):
+        return AD_Keep.poll(ctx)
+
+    def invoke(self, ctx, event):
+        s = ctx.scene
+        name = title_of(s) or "My " + native.LEVELS[s.get("ad_level", "LA")][0]
+        self.filepath = str(levels_folder().parent / (name + SHARE_EXT))  # Documents
+        ctx.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
+
+    def execute(self, ctx):
+        try:
+            skipped = share_level(ctx.scene, self.filepath)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        if skipped:
+            names = ", ".join(skipped[:5]) + (f" and {len(skipped) - 5} more" if len(skipped) > 5 else "")
+            self.report({"WARNING"}, f"Shared without what the game cannot use: {names}")
+        else:
+            self.report({"INFO"}, "Shared as " + Path(self.filepath).name)
+        return {"FINISHED"}
+
+
+class AD_OpenShared(bpy.types.Operator, ImportHelper):
+    bl_idname = "arena.open_shared"
+    bl_label = "Open shared level"
+    bl_description = "Add someone's shared level to My levels, built from your own disc"
+    filename_ext = SHARE_EXT
+    filter_glob: StringProperty(default="*" + SHARE_EXT, options={"HIDDEN"})
+
+    @classmethod
+    def poll(cls, ctx):
+        return AD_Level.poll(ctx)
+
+    def execute(self, ctx):
+        old = ctx.scene
+        try:
+            keep(old)
+            s = open_shared(self.filepath, old)
+        except Exception as exc:
+            self.report({"ERROR"}, str(exc))
+            return {"CANCELLED"}
+        if s.ad_car and ctx.space_data and ctx.space_data.type == "VIEW_3D":
+            view(ctx, s.ad_car.location)
+        self.report({"INFO"}, f"Added to My levels as {title_of(s)}")
         return {"FINISHED"}
 
 
@@ -1753,6 +2341,7 @@ class AD_LevelMenu(bpy.types.Menu):
             l.operator("arena.level", text=title, icon=icon).mine = title
         if not mine:
             l.label(text="Edits are saved here for you")
+        l.operator("arena.open_shared", icon="IMPORT")
         others = [x for x in bpy.data.scenes if level_name(x) and not x.get("ad_la")]
         if others:
             l.separator()
@@ -1951,15 +2540,8 @@ def topology(obj):
     return hashlib.sha256(shape.encode()).hexdigest()
 
 
-def native_geometry(s, data):
-    """Match Blender edits to the original disc offsets. Never trust offsets from a scene."""
-    binding = {"pieces": [], "pickups": [], "faces": []}
-    parts = []
-    verts, faces, picks = model(data, parts, bindings=binding)
-    staged = bytearray(data)
-    changes, seen, markers = {}, set(), set()
-    edits = 0
-    pieces = {}
+def item_objects(s, picks):
+    """The marker standing for each of the level's own items, and every added one with the item it copies."""
     found, added = {}, []
     for obj in sorted(s.objects, key=lambda o: o.name):
         if "ad_pickup" in obj:
@@ -1970,13 +2552,30 @@ def native_geometry(s, data):
             if k is None:
                 raise ValueError(f"This level has no {native.ITEMS.get(ident, ident)} to copy")
             added.append((k, obj))
+    kept = {}
     for k, obs in found.items():
         if not 0 <= k < len(picks):
             raise ValueError("Unrecognized item marker. Open a fresh copy of the level.")
-        markers.add(k)
         # Shift+D makes more of an item: the one nearest its old place stays that item.
-        obj = min(obs, key=lambda o: (world(o).translation - picks[k][1]).length)
-        added.extend((k, o) for o in obs if o != obj)
+        kept[k] = min(obs, key=lambda o: (world(o).translation - picks[k][1]).length)
+        added.extend((k, o) for o in obs if o != kept[k])
+    # By what they are and where, so object names do not change the game files.
+    added.sort(key=lambda item: (item[0], tuple(world(item[1]).translation)))
+    return kept, added
+
+
+def native_geometry(s, data):
+    """Match Blender edits to the original disc offsets. Never trust offsets from a scene."""
+    binding = {"pieces": [], "pickups": [], "faces": []}
+    parts = []
+    verts, faces, picks = model(data, parts, bindings=binding)
+    staged = bytearray(data)
+    changes, seen = {}, set()
+    edits = 0
+    pieces = {}
+    kept, added = item_objects(s, picks)
+    markers = set(kept)
+    for k, obj in kept.items():
         spot = world(obj).translation
         if (spot - picks[k][1]).length < 0.004:
             continue
@@ -2054,7 +2653,7 @@ def native_props(s):
         if min(p[2] for p in pts[4:]) <= pts[0][2]:
             raise ValueError(f"{ob.name}: keep a positive height")
         props.append((kind, pts, textures.export_prop(s, ob, pts)))
-    return props
+    return sorted(props, key=repr)  # the same game files however the objects are listed
 
 
 def preview_only(s):
@@ -2227,6 +2826,9 @@ class AD_Panel(bpy.types.Panel):
             r.operator("arena.keep", icon="FILE_TICK")
             r.operator("arena.rename", text="Name", icon="GREASEPENCIL")
             l.label(text="Saved in My levels" if title_of(s) else "Original • Edits save as a new level")
+            r = l.row(align=True)
+            r.operator("arena.share", icon="EXPORT")
+            r.operator("arena.open_shared", text="Open shared", icon="IMPORT")
             button(l, "REFRESH", "Refresh disc textures", "FILE_REFRESH")
             if s.get("ad_level", "LA") == "LA":
                 l.prop(s, "ad_music", slider=True)
@@ -2250,6 +2852,7 @@ class AD_Panel(bpy.types.Panel):
                     l.label(text="Where it puts you" if ob["ad_end"] else "Move it, or X to remove the warp")
         elif not s.get("ad_demo") and not s.get("ad_source"):
             l.prop(s, "ad_disc", text="")
+            l.operator("arena.open_shared", icon="IMPORT")
             button(l, "COURSE", "Create practice course", "ADD")
         playable = s.get("ad_la") or s.get("ad_source")
         if playable:
@@ -2332,7 +2935,7 @@ def set_game(_, value):
     _game_path = value
 
 
-classes = (AD_Action, AD_Level, AD_Keep, AD_Rename, AD_LevelMenu, AD_ItemMenu, AD_Drive, AD_Play, AD_Panel)
+classes = (AD_Action, AD_Level, AD_Keep, AD_Rename, AD_Share, AD_OpenShared, AD_LevelMenu, AD_ItemMenu, AD_Drive, AD_Play, AD_Panel)
 keys = []
 
 

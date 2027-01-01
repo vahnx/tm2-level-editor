@@ -134,6 +134,11 @@ def disc(s, key=None):
     return ad.disc_files(bpy.path.abspath(s.ad_disc), native.level_paths(key)[:2])
 
 
+def texture_id(page, clut, rect):
+    """The name a level's texture goes by: its page, palette (none for 16-bit) and rectangle."""
+    return f"{page & 0x19F}-{clut if page >> 7 & 3 != 2 else 0}-{'-'.join(map(str, rect))}"
+
+
 def catalog(s):
     """Every texture the level's faces use, and which disc record each piece's face comes from."""
     key = (bpy.path.abspath(s.ad_disc), s.get("ad_level", "LA"))
@@ -144,6 +149,7 @@ def catalog(s):
     parts = []
     verts, faces, _ = ad.model(data, parts, bindings=binding)
     swatches, pieces, users, found = {}, [], {}, {}
+    palettes = set()  # every (page, palette) a face draws with
     for k, (va, vb, fa, fb) in enumerate(parts):
         lookup = {}
         for f in range(fa, fb):
@@ -160,6 +166,8 @@ def catalog(s):
             page, clut, uv, rect, times = entry
             ident = f"{page}-{clut}-{'-'.join(map(str, rect))}"
             found[record] = ident
+            words = struct.unpack_from("<2I", data, record + 16 + 4 * data[record + 1])
+            palettes.add((words[1] >> 16, words[0] >> 16))
             points = [verts[v] for v in faces[f]]
             normal = Vector()
             for i, a in enumerate(points):
@@ -192,7 +200,7 @@ def catalog(s):
             else {"floor": "GROUND", "wall": "WALLS", "slope": "SLOPES"}[kind]
         )
     mark_own_colors(swatches)
-    result = _catalogs[key] = dict(swatches=swatches, pieces=pieces, users=users)
+    result = _catalogs[key] = dict(swatches=swatches, pieces=pieces, users=users, palettes=palettes)
     return result
 
 
@@ -437,7 +445,7 @@ def export_faces(s, data, parts, binding, verts, faces, objects):
     """Write painted scenery faces into the staged model. Returns how many disc faces changed."""
     known = paints(s)
     done = set()
-    for k, ob in objects.items():
+    for k, ob in sorted(objects.items()):
         values = face_values(ob)
         if not any(values):
             continue
@@ -792,8 +800,7 @@ def swatch_of(s, ob, index):
     cat = catalog(s)
     if ident and str(ident) in known:
         p = known[str(ident)]
-        a, b, c, d = p["rect"]
-        return f"{p['page'] & 0x19F}-{p['clut'] if p['page'] >> 7 & 3 != 2 else 0}-{a}-{b}-{c}-{d}", dict(p)
+        return texture_id(p["page"], p["clut"], p["rect"]), dict(p)
     if not ob.get("ad_base"):
         return None, None
     lookup = cat["pieces"][ob["ad_piece"]]

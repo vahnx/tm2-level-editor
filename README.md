@@ -62,6 +62,18 @@ These work on any level from your disc, and are saved with it in **My levels**. 
 - **Add a teleporter:** **Add teleporter** puts an entrance ahead of the car and an exit beyond it. Move both, scale the entrance to resize it, and rotate the exit on Z to set which way you come out. It is one way; add a second one for the trip back. The game draws it in purple, and a level can have 8.
 - **Paris and Holland warps:** move an entrance to move the pad that takes you, and move an exit to change where it puts you. **X** on an entrance removes that warp. The picture of the pad on the ground stays where it was.
 
+## Share a level
+
+**Share level** saves your level as a small `.tm2level` file. Send that file, not your .blend, which holds the whole level from your disc.
+
+**Open shared level** (in the sidebar and in the level list) builds it from the recipient's own disc and adds it to **My levels**. It never replaces a level that is already there: a name that is taken gets a number. Both of you need the same release of the game, and the editor says so if the discs differ.
+
+The file holds only what differs from the original: which level it is and a fingerprint of that level's disc files, moved terrain vertices and route points, moved and added items, teleporters, moved and removed warps, Barriers and Ramps, where the car is parked, painted faces (which of the level's textures, how it lies, and the brightness you picked up with it) and your imported pictures. It holds no disc geometry, textures or sounds. Imported pictures travel inside it, so share only pictures you may share.
+
+It does not carry your own meshes, lights and other objects added in Blender, which do not reach the game either. **Share level** names what it left out. Materials or UVs you changed by hand in Blender are not carried: paint with the **Textures** panel. A level the game could not play, such as one with half a teleporter, is refused with the reason.
+
+A shared file is plain JSON. Opening one runs nothing from it, and every value is checked before it is used.
+
 ## Play your edits in OpenTM2
 
 1. Double-click **TM2 Level Editor.cmd**, choose a level and edit. Move terrain, routes or items, or add items, teleporters, a **Barrier** or a **Ramp**.
@@ -145,6 +157,7 @@ Run the tests from the project directory using Blender 5.2.
     blender --background --factory-startup --python-exit-code 1 --python test_levels.py
     blender --background --factory-startup --python-exit-code 1 --python test_mylevels.py
     blender --background --factory-startup --python-exit-code 1 --python test_textures.py
+    blender --background --factory-startup --python-exit-code 1 --python test_share.py
     blender --background --factory-startup --python-exit-code 1 --python test_items.py -- --play
     blender --background --factory-startup --python-exit-code 1 --python test_native.py
     blender --background --factory-startup --python-exit-code 1 --python test_native.py -- --play

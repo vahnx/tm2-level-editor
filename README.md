@@ -4,6 +4,16 @@ Edit a Twisted Metal 2 arena in Blender, press **F8**, and play it on your PC th
 
 You need Windows, Blender 5.2, a disc image of your own **PlayStation** Twisted Metal 2 (USA) as `.cue` and `.bin` files, and [OpenTM2](https://github.com/Tokatta007/OpenTM2) with its first-run setup finished. No game files are included.
 
+![A graffiti wall, a ramp and a Twisted Metal sign added to Los Angeles in Blender](docs/images/editor-build.jpg)
+
+Press **F8** and the same build is in a real match:
+
+![The same barriers and ramp seen from the car in OpenTM2](docs/images/in-game.jpg)
+
+All eight arenas open from your disc. This is Paris:
+
+![The Paris arena open in the level editor](docs/images/editor-paris.jpg)
+
 ## Set up OpenTM2
 
 You do this once.

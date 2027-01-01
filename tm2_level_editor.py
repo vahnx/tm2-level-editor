@@ -1,7 +1,7 @@
 bl_info = {
     "name": "TM2 Level Editor | OpenTM2",
     "author": "TM2 Level Editor",
-    "version": (0, 7, 0),
+    "version": (0, 8, 0),
     "blender": (5, 2, 0),
     "category": "3D View",
     "location": "3D View > N > Drive",

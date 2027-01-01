@@ -32,6 +32,11 @@ FLAGS=getattr(subprocess,"CREATE_NO_WINDOW",0)
 
 RAMP_SINK=48  # A ramp's solid part stays under its drivable surface, or it snags the car
 SPACING=800  # OpenTM2 moves a car that starts within 700 units of another
+ITEMS={401:"Fire missile",403:"Homing missile",404:"Power missile",406:"Remote bomb",411:"Napalm",
+       413:"Ricochet bomb",417:"Full health",418:"Health",419:"Lightning",430:"Turbo"}
+ITEM_LIMIT=128  # pickup places OpenTM2 holds (1.1.41; older builds load the first 50)
+TELEPORTERS=8  # teleN lines OpenTM2 reads
+PADS={"warp1":694,"warp2":695,"warp3":696}  # the ids of the invisible boxes that are the warp pads
 
 def find_install():
     # No machine-specific paths in the add-on or archive.
@@ -213,22 +218,100 @@ def tiled(points,paint):
             out+=struct.pack("<4B4HI4B4I",4,1,9,9,a,a+1,c,c+1,0x95840000,*paint["tint"],0x2c,*words)
     return out,nx*ny
 
-def add_props(files,info,props):
-    """Append independent DXSP nodes and collision. Leave all existing pointers intact."""
-    if not props: return
-    data=bytearray(files["dmd"])
+def open_root(data):
+    """The arena's top node, ready to take more children: base address, pointer offset, a copy of the node."""
     base=struct.unpack_from("<I",data,12)[0]
     slot=find_root(data)
     root=struct.unpack_from("<I",data,slot)[0]-base
     if root<0 or root+24>len(data) or data[root]!=1:
         raise ValueError("Unsupported DMD environment root")
-    head=data[root:root+24+4*data[root+20]]
+    return base,slot,data[root:root+24+4*data[root+20]]
+
+def append(data,base,blob):
+    data.extend(bytes((-len(data))%4))
+    ptr=base+len(data)
+    data.extend(blob)
+    return ptr
+
+def add_items(data,items):
+    """More pickups. Each is a copy of one of the level's own pickup nodes, sharing its model, at a new place.
+    items holds (offset of the node to copy, game x y z)."""
+    if not items: return data
+    data=bytearray(data)
+    base,slot,head=open_root(data)
+    if head[20]+len(items)>255: raise ValueError("Too many added items")
+    for node,point in items:
+        if data[node] not in (4,5): raise ValueError("This level's item cannot be copied")
+        start,count,place=(20,18,4) if data[node]==4 else (40,38,24)
+        blob=bytearray(data[node:node+start+4*data[node+count]])
+        struct.pack_into("<3i",blob,place,*point)
+        head+=struct.pack("<I",append(data,base,blob))
+        head[20]+=1
+    struct.pack_into("<I",data,slot,append(data,base,head))
+    return data
+
+def warp_pads(data):
+    """Every warp pad box in the arena: (id, offset, where its parents put it)."""
+    base=struct.unpack_from("<I",data,12)[0]
+    def ptr(o):
+        v=struct.unpack_from("<I",data,o)[0]
+        return v-base if v else None
+    found,seen=[],set()
+    todo=[(ptr(find_root(data)),(0,0,0))]
+    while todo:
+        o,t=todo.pop()
+        if o is None or (o,t) in seen: continue
+        seen.add((o,t))
+        op,_,ident=struct.unpack_from("<BBH",data,o)
+        if op in (4,5): t=tuple(a+b for a,b in zip(t,struct.unpack_from("<3i",data,o+(4 if op==4 else 24))))
+        if op==8 and ident in PADS.values(): found.append((ident,o,t))
+        if op in (1,3,4,5,9):
+            start,count={1:(24,20),3:(32,11),4:(20,18),5:(40,38),9:(16,6)}[op]
+            kids=[ptr(o+start+4*i) for i in range(data[o+count])]
+        elif op==2: kids=[ptr(ptr(o+20+4*j)+8) for j in range(struct.unpack_from("<I",data,o+16)[0])]
+        elif op==11: kids=[ptr(o+8),ptr(o+12)]
+        elif op==12: kids=[ptr(o+8+4*i) for i in range(struct.unpack_from("<H",data,o+6)[0])]
+        else: kids=[]
+        todo.extend((k,t) for k in kids)
+    return found
+
+def shifted(box,d):
+    """A copy of a collision box, moved by d: only its six plane limits change."""
+    box=bytearray(box)
+    for side in range(2):
+        for k in range(3):
+            row=struct.unpack_from("<3h",box,16+32*side+6*k)
+            at=16+32*side+20+4*k
+            struct.pack_into("<i",box,at,struct.unpack_from("<i",box,at)[0]-round(sum(a*b for a,b in zip(row,d))/4096))
+    return box
+
+def move_pads(data,moves):
+    """moves: pad id -> None to switch it off, or (old, new) game places to move it between.
+    A pad is sunk far under the arena where it was. A moved one is added again under the top node."""
+    pads=[p for p in warp_pads(data) if p[0] in moves]
+    if not pads: return data
+    data=bytearray(data)
+    for ident,o,t in pads:
+        box=data[o:o+80]
+        data[o:o+80]=shifted(box,(0,0,-30000))
+        if moves[ident] is None: continue
+        old,new=moves[ident]
+        base,slot,head=open_root(data)
+        hit=append(data,base,shifted(box,tuple(b-a+c for a,b,c in zip(old,new,t))))
+        head+=struct.pack("<I",append(data,base,struct.pack("<BBH3iiBBHI",1,0,0,*new,600,1,4,0,hit)))
+        head[20]+=1
+        head[21]|=4  # it has something solid below it
+        struct.pack_into("<I",data,slot,append(data,base,head))
+    return data
+
+def add_props(files,info,props):
+    """Append independent DXSP nodes and collision. Leave all existing pointers intact."""
+    if not props: return
+    data=bytearray(files["dmd"])
+    base,slot,head=open_root(data)
     if head[20]+len(props)>255: raise ValueError("Too many test objects")
     def store(blob):
-        data.extend(bytes((-len(data))%4))
-        ptr=base+len(data)
-        data.extend(blob)
-        return ptr
+        return append(data,base,blob)
     ramps=[]
     for kind,p,*paint in props:
         ramp=kind=="RAMP"

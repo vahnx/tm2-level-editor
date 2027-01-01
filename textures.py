@@ -104,6 +104,31 @@ def front_of(ob, points):
 # ------------------------------------------------------------------ the disc's textures
 
 
+def worn(data, record, count):
+    """The texture a disc face wears: page, palette, UVs, the rectangle it shows, and how often across and down."""
+    entry = ad.face_uv(data, record, count)
+    if not entry:
+        return None
+    (page, clut, window), uv = entry
+    xs, ys = zip(*uv)
+    lo, hi = (min(xs), min(ys)), (max(xs), max(ys))
+    if not window:
+        return page, clut, uv, (*lo, *hi), (1.0, 1.0)
+    first, last = ad.texels(window, 0, 0), ad.texels(window, 255, 255)
+    # A window repeats its square, so the swatch is that square and the face holds several of it.
+    times = tuple(max(1.0, (hi[i] - lo[i] + 1) / (last[i] - first[i] + 1)) for i in range(2))
+    return page, clut, uv, (*first, *last), times
+
+
+def wear(points, front, uv, rect, times):
+    """Turn, flip and size of one repeat of a disc face's texture."""
+    st, size = frame(points, front)
+    xs, ys = zip(*uv)
+    rot, flip = orientation(st, uv, (min(xs), min(ys), max(xs), max(ys)))
+    across, down = times[::-1] if rot % 2 else times
+    return rot, flip, [max(size[0] / across, 0.5), max(size[1] / down, 0.5)]
+
+
 def disc(s, key=None):
     key = key or s.get("ad_level", "LA")
     return ad.disc_files(bpy.path.abspath(s.ad_disc), native.level_paths(key)[:2])
@@ -129,12 +154,10 @@ def catalog(s):
             if record in found:
                 continue
             found[record] = None
-            entry = ad.face_uv(data, record, count)
+            entry = worn(data, record, count)
             if not entry:
                 continue
-            (page, clut), uv = entry
-            xs, ys = zip(*uv)
-            rect = (min(xs), min(ys), max(xs), max(ys))
+            page, clut, uv, rect, times = entry
             ident = f"{page}-{clut}-{'-'.join(map(str, rect))}"
             found[record] = ident
             points = [verts[v] for v in faces[f]]
@@ -158,9 +181,8 @@ def catalog(s):
             # The largest whole quad shows how the disc lays this texture, and how big.
             score = area + (1e6 if count == 4 else 0)
             if score > swatch["best"]:
-                st, size = frame(points, front)
-                rot, flip = orientation(st, uv, rect)
-                swatch.update(best=score, rot=rot, flip=flip, size=[max(size[0], 0.5), max(size[1], 0.5)],
+                rot, flip, size = wear(points, front, uv, rect, times)
+                swatch.update(best=score, rot=rot, flip=flip, size=size,
                               tint=list(data[record + 16 : record + 19]))
         pieces.append(lookup)
     for swatch in swatches.values():
@@ -445,6 +467,8 @@ def export_faces(s, data, parts, binding, verts, faces, objects):
             words[0] |= paint["clut"] << 16
             words[1] |= paint["page"] << 16
             struct.pack_into(f"<{count}I", data, start, *words)
+            if data[record] & 128 and data[start + 4 * count + 3] == 0xE2:
+                struct.pack_into("<I", data, start + 4 * count, 0xE2000000)  # or the game crops the new paint
             done.add(record)
     return len(done)
 
@@ -779,21 +803,19 @@ def swatch_of(s, ob, index):
     data, _ = disc(s)
     record, local = entries[0]
     count = len(local)
-    entry = ad.face_uv(data, record, count)
+    entry = worn(data, record, count)
     if not entry:
         return None, None
-    (page, clut), uv = entry
-    xs, ys = zip(*uv)
-    ident = f"{page}-{clut}-{min(xs)}-{min(ys)}-{max(xs)}-{max(ys)}"
+    page, clut, uv, rect, times = entry
+    ident = f"{page}-{clut}-{'-'.join(map(str, rect))}"
     swatch = dict(cat["swatches"].get(ident, {}))
     if not swatch:
         return None, None
     # Keep this face's own direction, size and lighting.
     placed = ad.world(ob)
     points = [placed @ ob.data.vertices[i].co for i in local]
-    st, size = frame(points, front_of(ob, points))
-    rot, flip = orientation(st, uv, swatch["rect"])
-    swatch.update(rot=rot, flip=flip, size=[max(size[0], 0.5), max(size[1], 0.5)],
+    rot, flip, size = wear(points, front_of(ob, points), uv, rect, times)
+    swatch.update(rot=rot, flip=flip, size=size,
                   tint=list(data[record + 16 : record + 19]))
     return ident, swatch
 

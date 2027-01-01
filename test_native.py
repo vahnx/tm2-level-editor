@@ -44,7 +44,8 @@ def starts(files):
 files, notes = export()
 assert not notes, notes
 for ext in native.EXT:
-    assert files["arena." + ext] == disc[ext], ext
+    want = native.move_pads(disc[ext], ad.pad_moves(s, "LA")) if ext == "dmd" else disc[ext]
+    assert files["arena." + ext] == want, ext
 assert starts(files) == [0]
 
 # The start follows the parked car. More cars get nearby, separated points.

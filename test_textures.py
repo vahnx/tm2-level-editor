@@ -48,6 +48,11 @@ s.ad_swatch = pick["id"]
 wall = ad.box("Barrier", car.location + Vector((0, -9, 2)), (12, 1, 5), s.collection, "Concrete")
 wall["ad_prop"] = "WALL"
 bpy.context.view_layer.update()
+def untouched():
+    """The disc's arena as a test match gets it: pads that lead nowhere are off."""
+    return native.move_pads(disc["dmd"], ad.pad_moves(s, "LA"))
+
+
 plain = export()[0]["arena.dmd"]
 select(wall)
 assert bpy.ops.arena.paint() == {"FINISHED"}
@@ -79,19 +84,19 @@ assert bpy.ops.arena.paint() == {"FINISHED"}
 
 # Scenery: paint a piece, then put it back exactly.
 bpy.data.objects.remove(wall)
-assert export()[0]["arena.dmd"] == disc["dmd"]
+assert export()[0]["arena.dmd"] == untouched()
 piece = next(o for o in s.objects if o.get("ad_piece") == 40)
 uv_before = [tuple(u.uv) for u in piece.data.uv_layers.active.data]
 slots = [p.material_index for p in piece.data.polygons]
 select(piece)
 assert bpy.ops.arena.paint() == {"FINISHED"}
 files, notes = export()
-changed = sum(a != b for a, b in zip(files["arena.dmd"], disc["dmd"]))
-assert len(files["arena.dmd"]) == len(disc["dmd"]) and changed and not notes, (changed, notes)
+changed = sum(a != b for a, b in zip(files["arena.dmd"], untouched()))
+assert len(files["arena.dmd"]) == len(untouched()) and changed and not notes, (changed, notes)
 assert files["arena.tms"] == disc["tms"]
 print("scenery paint changed", changed, "bytes")
 assert bpy.ops.arena.paint(erase=True) == {"FINISHED"}
-assert export()[0]["arena.dmd"] == disc["dmd"]
+assert export()[0]["arena.dmd"] == untouched()
 assert uv_before == [tuple(u.uv) for u in piece.data.uv_layers.active.data]
 assert slots == [p.material_index for p in piece.data.polygons]
 
@@ -99,7 +104,7 @@ assert slots == [p.material_index for p in piece.data.polygons]
 face = next(p.index for p in piece.data.polygons if tx.swatch_of(s, piece, p.index)[0])
 ident, swatch = tx.swatch_of(s, piece, face)
 tx.paint_faces(s, piece, [face], tx.add_paint(s, swatch))
-same = sum(a != b for a, b in zip(export()[0]["arena.dmd"], disc["dmd"]))
+same = sum(a != b for a, b in zip(export()[0]["arena.dmd"], untouched()))
 print("own texture repaint changes", same, "bytes")
 assert same <= 8
 tx.paint_faces(s, piece, [face], 0)
@@ -139,7 +144,7 @@ with tempfile.TemporaryDirectory() as d:
     assert bpy.ops.arena.import_texture(filepath=img.filepath_raw) == {"FINISHED"}
 files, _ = export()
 assert len(files["arena.tms"]) == len(disc["tms"]) and files["arena.tms"] != disc["tms"]
-assert files["arena.dmd"] == disc["dmd"]
+assert files["arena.dmd"] == untouched()
 shown = tx.decode(ad.video_memory(files["arena.tms"]), pick)
 colors = shown[:, :, :3].reshape(-1, 3)
 print("imported picture: own palette", tx.replaced(s)[0]["own"], "colors", len(np.unique(colors.round(2), axis=0)), "mean", colors.mean(0).round(2))

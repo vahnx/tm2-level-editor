@@ -34,7 +34,7 @@ The button at the top of the Drive sidebar has two lists.
 
 Edits save when you switch level, press F8 or close Blender, and about once a minute in between. **Save level** saves right away. Each level is a file in **Documents/TM2 Level Editor Levels**. The save before it is kept next to it, ending in .blend1. To go back to that one, close Blender and rename it to end in .blend. To delete a level, close Blender and delete its file.
 
-Amazonia and Holland have thousands of pieces and take longer to open. Test matches leave out each level's scripted events, such as falling landmarks, moving trains and earthquakes. Only Paris and Holland keep their teleporters. Lightning strikes work in Los Angeles and Hong Kong only. Some textures in the Blender view can look scrambled, on the Paris tower for example, but are correct in the game.
+Amazonia and Holland have thousands of pieces and take longer to open. Test matches leave out each level's scripted events, such as falling landmarks, moving trains and earthquakes. Only Paris and Holland keep their warps. The other levels' warp pads do nothing in a test match. Lightning strikes work in Los Angeles and Hong Kong only.
 
 ## Paint textures
 
@@ -53,9 +53,18 @@ Some textures are cut-outs, such as fences and skylines. The panel warns that th
 
 Limits: textures come from the level you have open. Distant versions of scenery and animated frames keep their old textures. Scenery the game draws in several places changes in all of them.
 
+## Items and teleporters
+
+These work on any level from your disc, and are saved with it in **My levels**. Tick **Routes, items and warps** to see the markers.
+
+- **Move an item:** drag its marker with G.
+- **Add an item:** **Add item** puts one ahead of the car. The list has the kinds that level already uses. **Shift+D** copies a marker, and **X** deletes an item you added. The level's own items cannot be deleted. A level holds 128 items.
+- **Add a teleporter:** **Add teleporter** puts an entrance ahead of the car and an exit beyond it. Move both, scale the entrance to resize it, and rotate the exit on Z to set which way you come out. It is one way; add a second one for the trip back. The game draws it in purple, and a level can have 8.
+- **Paris and Holland warps:** move an entrance to move the pad that takes you, and move an exit to change where it puts you. **X** on an entrance removes that warp. The picture of the pad on the ground stays where it was.
+
 ## Play your edits in OpenTM2
 
-1. Double-click **TM2 Level Editor.cmd**, choose a level and edit. Move terrain, routes or pickups, or add a **Barrier** or **Ramp**.
+1. Double-click **TM2 Level Editor.cmd**, choose a level and edit. Move terrain, routes or items, or add items, teleporters, a **Barrier** or a **Ramp**.
 2. Park the car where you want to begin. **Place car at 3D cursor** moves it.
 3. Choose a **Driver** and **Opponents** in the Drive sidebar and press **F8**. OpenTM2 opens in its own window, skips the logo and title movies, and starts a Deathmatch.
 4. Quit the match to return. The next F8 sends your latest edits.
@@ -74,7 +83,7 @@ With no opponents you start at the route point nearest the parked car. With oppo
 
 Each match uses a temporary arena and a temporary copy of your OpenTM2 settings, both deleted when the game closes. The installed game, its settings and your disc are not changed. Settings changed during a test match are not kept.
 
-**What reaches the game:** moved terrain vertices, painted textures and imported pictures, route points, pickups, and Barriers and Ramps, which are solid and drivable.
+**What reaches the game:** moved terrain vertices, painted textures and imported pictures, route points, moved and added items, teleporters, moved and removed warps, and Barriers and Ramps, which are solid and drivable.
 
 **What does not:**
 
@@ -82,7 +91,7 @@ Each match uses a temporary arena and a temporary copy of your OpenTM2 settings,
 - Other added meshes stay in Blender. The add-on names them when you press F8.
 - Deleting terrain or changing its topology is refused, not silently dropped.
 - Keep Barriers and Ramps upright. Low decks need lower ramps: many are only 2.4 units above the road.
-- Teleporters, quake scripts and original terrain collision cannot be edited.
+- Quake scripts and original terrain collision cannot be edited.
 
 If the game is not found, set **Game** in the Drive sidebar, or the OPENTM2_EXE and OPENTM2_TRACK01 environment variables. The game path is kept for the session only, so an opened .blend can never choose a program to run.
 
@@ -90,7 +99,7 @@ If the game is not found, set **Game** in the Drive sidebar, or the OPENTM2_EXE 
 
 Double-click **TM2 Level Editor.cmd** for a fresh session, then choose a level. Levels load from your PS1 Track 01 BIN. The add-on reads the image in place without writing to it. To choose a different image, use the Track 01 field before picking a level.
 
-Press **Shift+F8** over the viewport to drive the Blender preview, **Tab** to park, then select a terrain piece. Use G to move it or Tab for mesh editing. Return to Object Mode before driving. Use the **Routes and pickups** checkbox in Drive to show markers. The initial car position uses route point zero and faces west. The preview reads FREEWAY.TMS directly from your disc and uses original face UVs and palettes in Solid > Texture with the disc’s baked corner colors. The 44 untextured faces use solid colors. The preview uses mesh collisions and omits scripted destruction, AI and interactive pickups.  Save edits locally using Save As and reopen your saved work through File > Open in a launched session.
+Press **Shift+F8** over the viewport to drive the Blender preview, **Tab** to park, then select a terrain piece. Use G to move it or Tab for mesh editing. Return to Object Mode before driving. Use the **Routes, items and warps** checkbox in Drive to show markers. The initial car position uses route point zero and faces west. The preview reads FREEWAY.TMS directly from your disc and uses original face UVs and palettes in Solid > Texture with the disc’s baked corner colors. The 44 untextured faces use solid colors. The preview uses mesh collisions and omits scripted destruction, AI and interactive pickups.  Save edits locally using Save As and reopen your saved work through File > Open in a launched session.
 
 ### Disc visuals and sound
 
@@ -136,6 +145,7 @@ Run the tests from the project directory using Blender 5.2.
     blender --background --factory-startup --python-exit-code 1 --python test_levels.py
     blender --background --factory-startup --python-exit-code 1 --python test_mylevels.py
     blender --background --factory-startup --python-exit-code 1 --python test_textures.py
+    blender --background --factory-startup --python-exit-code 1 --python test_items.py -- --play
     blender --background --factory-startup --python-exit-code 1 --python test_native.py
     blender --background --factory-startup --python-exit-code 1 --python test_native.py -- --play
     blender --factory-startup --enable-event-simulate --python launch.py --python test_ui.py -- --la

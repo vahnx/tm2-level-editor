@@ -22,7 +22,8 @@ for key in [a for a in args if a in native.LEVELS] or native.LEVELS:
         out, notes = ad.prepare_native(s, Path(d))
         assert not notes, notes
         for ext in native.EXT:
-            assert (out / ("arena." + ext)).read_bytes() == disc[ext], (key, ext)
+            want = native.move_pads(disc[ext], ad.pad_moves(s, key)) if ext == "dmd" else disc[ext]
+            assert (out / ("arena." + ext)).read_bytes() == want, (key, ext)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         # A barrier and a ramp land in this level's arena and terrain tables.
         for kind, ramp in (("WALL", False), ("RAMP", True)):

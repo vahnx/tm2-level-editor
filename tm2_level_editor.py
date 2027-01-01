@@ -20,6 +20,7 @@ else:
     import textures
 
 GAME, DISC = native.find_install()
+ITEM_HEIGHT = 0.0
 SCALE = 100
 active = None
 palette = {
@@ -105,9 +106,9 @@ def corner_light(key, rect, pad):
     y, x = np.mgrid[b - pad : d + pad + 1, a - pad : c + pad + 1].astype(np.float32)
     x = np.clip(x, a, c)
     y = np.clip(y, b, d)
-    uv, rgb = key[3:]
+    uv, rgb = key[4:]
     rgb = np.asarray(rgb, dtype=np.float32)
-    result = np.full((*x.shape, 3), key[2], np.float32)
+    result = np.full((*x.shape, 3), key[3], np.float32)
     best = np.full(x.shape, -np.inf, dtype=np.float32)
     for i, j, k in ([(0, 1, 2)] if len(uv) == 3 else [(0, 1, 3), (2, 3, 1)]):
         ax, ay = uv[i]
@@ -156,8 +157,8 @@ def vehicle_preview(s, col=None):
     verts, faces, _ = model(data, uv=uv, vehicle=True)
     for i, item in enumerate(uv):
         if item:
-            (page, _), xy = item
-            uv[i] = ((page, (256 + (page & 15)) * 64), xy)
+            (page, _, window), xy = item
+            uv[i] = ((page, (256 + (page & 15)) * 64, window), xy)
     rgba, coords = texture_preview(tms, uv, car_memory(tms))
     mat = disc_material(s, rgba, "ad_car_mat")
     if col is None:
@@ -683,7 +684,7 @@ def model(
         if 401 <= ident <= 430:
             pickups.append((ident, m.translation / SCALE))
             if bindings is not None:
-                bindings["pickups"].append((place, parent.copy()))
+                bindings["pickups"].append((place, parent.copy(), o))
             return
         if op == 2:
             if u(o + 16):
@@ -807,6 +808,13 @@ def disc_files(path, paths):
         return result
 
 
+def texels(window, u, v):
+    """The PS1 texture window (GP0 E2): tile one power-of-two square of the page."""
+    mx, my = (window & 31) * 8, (window >> 5 & 31) * 8
+    ox, oy = (window >> 10 & 31) * 8 & mx, (window >> 15 & 31) * 8 & my
+    return (u & ~mx) | ox, (v & ~my) | oy
+
+
 def face_uv(data, p, count):
     # DXSP stores color words before the GPU's UV/CLUT and UV/page words.
     n = data[p] & 127
@@ -817,7 +825,13 @@ def face_uv(data, p, count):
         raise ValueError("Unexpected Freeway UV record")
     words = struct.unpack_from("<" + str(n) + "I", data, start)
     page = (words[1] >> 16) & 0x19F
-    key = (page, words[0] >> 16 if page >> 7 != 2 else 0)
+    # A set high bit means a texture window follows the UVs. Much of the ground is drawn this way.
+    window = 0
+    if data[p] & 128:
+        word = struct.unpack_from("<I", data, start + 4 * n)[0]
+        if word >> 24 == 0xE2:
+            window = word & 0xFFFFF
+    key = (page, words[0] >> 16 if page >> 7 != 2 else 0, window)
     uv = [(w & 255, (w >> 8) & 255) for w in words]
     if n == 4:
         uv[2], uv[3] = uv[3], uv[2]
@@ -888,7 +902,7 @@ def texture_preview(tms, faces, memory=None):
         raise ValueError("Unexpected texture layout")
     atlas = np.zeros((height, width), dtype=np.uint16)
     for key, (a, b, c, d) in bounds.items():
-        page, clut = key[:2]
+        page, clut, window = key[:3]
         depth = page >> 7
         if depth > 2:
             raise ValueError("Unknown PS1 color depth")
@@ -896,6 +910,7 @@ def texture_preview(tms, faces, memory=None):
         div = 16 // bits
         u = np.arange(a, c + 1)
         v = np.arange(b, d + 1)[:, None]
+        u, v = texels(window, u, v)
         pixels = vram[256 * ((page >> 4) & 1) + v, (64 * (page & 15) + u // div) % 1024]
         if depth < 2:
             indices = (pixels >> ((u % div) * bits)) & ((1 << bits) - 1)
@@ -909,15 +924,15 @@ def texture_preview(tms, faces, memory=None):
         rgba[:, :, i] = ((atlas[::-1] >> (5 * i)) & 31) / 31.0
     rgba[:, :, 3] = atlas[::-1] != 0
     for key, (a, b, c, d) in bounds.items():
-        if len(key) >= 3:
+        if len(key) > 3:
             x, y = origins[key]
             block = rgba[::-1][
                 y + b - pad : y + d + 1 + pad, x + a - pad : x + c + 1 + pad, :3
             ]
             block *= (
                 corner_light(key, (a, b, c, d), pad)
-                if len(key) > 3
-                else np.array(key[2], dtype=np.float32) / 127
+                if len(key) > 4
+                else np.array(key[3], dtype=np.float32) / 127
             )
             np.minimum(block, 1, out=block)
     coords = []
@@ -1107,9 +1122,11 @@ def load_level(s, key):
         if r[-2]:
             ob["ad_links"] = list(r[3 : 3 + min(4, r[-2])])
     for i, (ident, p) in enumerate(picks):
-        marker(guides, f"Pickup {ident}", p, "Pickup")["ad_pickup"] = i
+        marker(guides, item_name(ident), p, "Pickup")["ad_pickup"] = i
     guides.hide_viewport = True
     s["ad_guides"] = guides.name
+    s["ad_kinds"] = sorted({ident for ident, _ in picks})
+    warp_markers(s, guides, key)
     s["ad_la"] = True
     s["ad_origin"] = hashlib.sha256(data).hexdigest()
     s["ad_spawn"] = tuple(Vector(records[0][:3]) / SCALE + Vector((0, 0, 0.56)))
@@ -1119,6 +1136,120 @@ def load_level(s, key):
 
 def load_la(s):
     load_level(s, "LA")
+
+
+def item_name(ident):
+    return "Item: " + native.ITEMS.get(ident, str(ident))
+
+
+def warp_markers(s, col, key):
+    """Markers for the disc warps a test match keeps. Made once, so a deleted entrance stays deleted."""
+    if s.get("ad_warps"):
+        return
+    have = {(o["ad_warp"], o["ad_end"]) for o in s.objects if "ad_warp" in o}
+    for name, v in disc_warps(key).items():
+        for end, label in enumerate(("entrance", "exit")):
+            if (name, end) not in have:
+                p = Vector(v[3 * end : 3 * end + 3]) / SCALE
+                ob = marker(col, f"Warp {name[4:]} {label}", p, "Warp")
+                ob["ad_warp"], ob["ad_end"] = name, end
+    s["ad_warps"] = True
+
+
+def disc_warps(key):
+    """The warps this level has destinations for: name -> entrance, exit, pair."""
+    lines = (line.partition(" = ") for line in native.LEVELS[key][4])
+    return {name: [int(x) for x in v.split(",")] for name, _, v in lines if name in native.PADS}
+
+
+def pad_moves(s, key):
+    """What happens to each warp pad. One without a destination would send cars to the middle of the map."""
+    warps, moves = disc_warps(key), {}
+    for name, ident in native.PADS.items():
+        if name not in warps:
+            moves[ident] = None
+            continue
+        here = next((o for o in s.objects if o.get("ad_warp") == name and o["ad_end"] == 0), None)
+        if here is None:
+            if s.get("ad_warps"):
+                moves[ident] = None
+        elif list(native.xyz(world(here).translation)) != warps[name][:3]:
+            moves[ident] = (warps[name][:3], native.xyz(world(here).translation))
+    return moves
+
+
+def teleporters(s):
+    """Added teleporters as (entrance, exit). Shift+D copies pair up in name order."""
+    ends = ({}, {})
+    for ob in sorted(s.objects, key=lambda o: o.name):
+        if "ad_tele" in ob:
+            ends[ob["ad_end"]].setdefault(ob["ad_tele"], []).append(ob)
+    pairs = []
+    for ident in sorted(set(ends[0]) | set(ends[1])):
+        a, b = ends[0].get(ident, []), ends[1].get(ident, [])
+        if len(a) != len(b):
+            raise ValueError(f"Teleporter {ident} needs both its entrance and its exit. Delete or add both.")
+        pairs.extend(zip(a, b))
+    return pairs
+
+
+def arena_lines(s, key):
+    """The level's extra arena.ini lines, with warps and teleporters where their markers are."""
+    warps = disc_warps(key)
+    lines = []
+    for line in native.LEVELS[key][4]:
+        name = line.partition(" = ")[0]
+        if name in warps:
+            v = list(warps[name])
+            for ob in s.objects:
+                if ob.get("ad_warp") == name:
+                    at = 3 * ob["ad_end"]
+                    v[at : at + 3] = native.xyz(world(ob).translation)
+            line = name + " = " + ", ".join(map(str, v))
+        lines.append(line)
+    pairs = teleporters(s)
+    if len(pairs) > native.TELEPORTERS:
+        raise ValueError(f"A level can have {native.TELEPORTERS} added teleporters")
+    for n, (a, b) in enumerate(pairs, 1):
+        into, out = world(a), world(b)
+        radius = min(3000, max(60, round(max(into.to_scale()) * a.empty_display_size * SCALE)))
+        # Blender turns counterclockwise from +Y. The game's heading is a compass: clockwise from north.
+        heading = round(-math.degrees(out.to_euler().z)) % 360
+        v = (*native.xyz(into.translation), radius, *native.xyz(out.translation), heading)
+        lines.append(f"tele{n} = " + ", ".join(map(str, v)))
+    return lines
+
+
+def ahead(s, distance, height):
+    """A spot in front of the car, that high above whatever ground is there."""
+    b = s.ad_car
+    yaw = b.rotation_euler.z
+    p = b.location + Vector((-sin(yaw) * distance, cos(yaw) * distance, 0))
+    graph = bpy.context.evaluated_depsgraph_get()
+    hit, at, *_ = s.ray_cast(graph, p + Vector((0, 0, 1.5)), Vector((0, 0, -1)), distance=20)
+    return Vector((p.x, p.y, (at.z if hit else b.location.z - 0.56) + height))
+
+
+def add_item(s, ident):
+    col = guide_collection(s)
+    col.hide_viewport = False
+    ob = marker(col, item_name(ident), ahead(s, 10, ITEM_HEIGHT), "Pickup")
+    ob["ad_item"] = ident
+    return ob
+
+
+def add_teleporter(s):
+    col = guide_collection(s)
+    col.hide_viewport = False
+    ident = 1 + max((o["ad_tele"] for o in s.objects if "ad_tele" in o), default=0)
+    a = marker(col, f"Teleporter {ident} entrance", ahead(s, 10, 0.5), "Warp")
+    a.empty_display_type, a.empty_display_size = "SPHERE", 2.5
+    b = marker(col, f"Teleporter {ident} exit", ahead(s, 25, 0), "Warp")
+    b.empty_display_type, b.empty_display_size = "ARROWS", 3
+    b.rotation_euler.z = s.ad_car.rotation_euler.z
+    a["ad_tele"] = b["ad_tele"] = ident
+    a["ad_end"], b["ad_end"] = 0, 1
+    return a
 
 
 def guide_collection(s):
@@ -1244,11 +1375,22 @@ def routes():
                 lines.extend(
                     (ob.matrix_world.translation, nodes[j].matrix_world.translation)
                 )
-    if lines:
-        shader = gpu.shader.from_builtin("UNIFORM_COLOR")
-        shader.bind()
-        shader.uniform_float("color", (0.08, 0.7, 1, 1))
-        batch_for_shader(shader, "LINES", {"pos": lines}).draw(shader)
+    jumps = []
+    ends = {}
+    for ob in ctx.visible_objects:
+        if "ad_warp" in ob or "ad_tele" in ob:
+            # Shift+D copies share a number and pair up in name order.
+            ident = ob.get("ad_warp") or ob.get("ad_tele")
+            ends.setdefault((ident, ob.name.partition(".")[2]), {})[ob["ad_end"]] = ob
+    for pair in ends.values():
+        if len(pair) == 2:
+            jumps.extend((pair[0].matrix_world.translation, pair[1].matrix_world.translation))
+    for points, color in ((lines, (0.08, 0.7, 1, 1)), (jumps, (0.75, 0.18, 1, 1))):
+        if points:
+            shader = gpu.shader.from_builtin("UNIFORM_COLOR")
+            shader.bind()
+            shader.uniform_float("color", color)
+            batch_for_shader(shader, "LINES", {"pos": points}).draw(shader)
 
 
 def focus(ctx, ob):
@@ -1314,6 +1456,15 @@ class AD_Action(bpy.types.Operator):
                 b.location = s.cursor.location + Vector((0, 0, 0.56))
                 b.rotation_euler = (0, 0, s.cursor.rotation_euler.z)
                 view(ctx, b.location)
+            elif self.action.startswith("ITEM:") or self.action == "TELEPORT":
+                if not s.get("ad_la") or not s.ad_car:
+                    raise ValueError("Open a level from your disc first")
+                if self.action == "TELEPORT":
+                    obj = add_teleporter(s)
+                else:
+                    obj = add_item(s, int(self.action[5:]))
+                focus(ctx, obj)
+                view(ctx, obj.location)
             else:
                 b = s.ad_car
                 yaw = b.rotation_euler.z
@@ -1380,6 +1531,8 @@ def content(s):
         if ob.get("ad_ignore"):
             continue
         h.update(repr((ob.get("ad_prop"), ob.get("ad_piece"), ob.get("ad_node"))).encode())
+        if any(k in ob for k in ("ad_item", "ad_tele", "ad_warp")):
+            h.update(repr((ob.get("ad_item"), ob.get("ad_tele"), ob.get("ad_warp"), ob.get("ad_end"))).encode())
         h.update(struct.pack("<16f", *(v for row in ob.matrix_basis for v in row)))
         if ob.type == "MESH":
             co = np.empty(3 * len(ob.data.vertices), np.float32)
@@ -1439,6 +1592,13 @@ def open_mine(title):
     if entries:
         s["ad_replaced"] = json.dumps([{**e, "image": pictures.get(e["image"], e["image"])} for e in entries])
     refresh_preview(s)
+    key = s.get("ad_level", "LA")
+    guides = guide_collection(s)
+    if guides:
+        warp_markers(s, guides, key)
+        if "ad_kinds" not in s:
+            data = disc_files(bpy.path.abspath(s.ad_disc), native.level_paths(key)[:1])[0]
+            s["ad_kinds"] = sorted({ident for ident, _ in model(data)[2]})
     _saved[s.session_uid] = content(s)
     return s
 
@@ -1598,6 +1758,18 @@ class AD_LevelMenu(bpy.types.Menu):
             l.separator()
         for x in others:
             l.operator("arena.level", text=level_name(x), icon="SCENE_DATA").scene = x.name
+
+
+class AD_ItemMenu(bpy.types.Menu):
+    bl_idname = "AD_MT_items"
+    bl_label = "Add item ahead of car"
+
+    def draw(self, ctx):
+        # Only kinds this level already has: an added item borrows that one's model.
+        for ident in ctx.scene.get("ad_kinds", []):
+            if ident in native.ITEMS:
+                op = self.layout.operator("arena.edit", text=native.ITEMS[ident])
+                op.action = f"ITEM:{ident}"
 
 
 class AD_Drive(bpy.types.Operator):
@@ -1788,20 +1960,34 @@ def native_geometry(s, data):
     changes, seen, markers = {}, set(), set()
     edits = 0
     pieces = {}
-    for obj in s.objects:
+    found, added = {}, []
+    for obj in sorted(s.objects, key=lambda o: o.name):
         if "ad_pickup" in obj:
-            k = obj["ad_pickup"]
-            if k in markers or not 0 <= k < len(picks):
-                raise ValueError("Duplicate pickup marker")
-            markers.add(k)
-            spot = world(obj).translation
-            if (spot - picks[k][1]).length < 0.004:
-                continue
-            off, parent = binding["pickups"][k]
-            if off is None:
-                raise ValueError(f"{obj.name} has no independent placement")
-            point = parent.inverted() @ (spot * SCALE)
-            struct.pack_into("<3i", staged, off, *native.xyz(point / SCALE))
+            found.setdefault(obj["ad_pickup"], []).append(obj)
+        elif "ad_item" in obj:
+            ident = obj["ad_item"]
+            k = next((i for i, p in enumerate(picks) if p[0] == ident), None)
+            if k is None:
+                raise ValueError(f"This level has no {native.ITEMS.get(ident, ident)} to copy")
+            added.append((k, obj))
+    for k, obs in found.items():
+        if not 0 <= k < len(picks):
+            raise ValueError("Unrecognized item marker. Open a fresh copy of the level.")
+        markers.add(k)
+        # Shift+D makes more of an item: the one nearest its old place stays that item.
+        obj = min(obs, key=lambda o: (world(o).translation - picks[k][1]).length)
+        added.extend((k, o) for o in obs if o != obj)
+        spot = world(obj).translation
+        if (spot - picks[k][1]).length < 0.004:
+            continue
+        off, parent = binding["pickups"][k][:2]
+        if off is None:
+            raise ValueError(f"{obj.name} has no independent placement")
+        point = parent.inverted() @ (spot * SCALE)
+        struct.pack_into("<3i", staged, off, *native.xyz(point / SCALE))
+    if len(picks) + len(added) > native.ITEM_LIMIT:
+        raise ValueError(f"A level holds {native.ITEM_LIMIT} items. Delete {len(picks) + len(added) - native.ITEM_LIMIT}.")
+    for obj in s.objects:
         if not obj.get("ad_base"):
             continue
         k = obj.get("ad_piece", -1)
@@ -1838,7 +2024,9 @@ def native_geometry(s, data):
     for off, point in changes.items():
         struct.pack_into("<3h", staged, off, *point)
     textures.export_faces(s, staged, parts, binding, verts, faces, pieces)
-    return staged, edits
+    items = [(binding["pickups"][k][2], native.xyz(world(o).translation)) for k, o in added]
+    staged = native.move_pads(staged, pad_moves(s, s.get("ad_level", "LA")))
+    return native.add_items(staged, items), edits
 
 
 def native_props(s):
@@ -1912,7 +2100,7 @@ def prepare_native(s, work):
         notes.append("Moved terrain looks different but keeps its original collision")
     native.add_props(files, info, native_props(s))
     files["tms"] = textures.patched(s, files["tms"])
-    native.write_level(out, files, info, native.LEVELS[key][4])
+    native.write_level(out, files, info, arena_lines(s, key))
     return out, notes
 
 
@@ -2048,9 +2236,18 @@ class AD_Panel(bpy.types.Panel):
                 l.prop(
                     guides,
                     "hide_viewport",
-                    text="Routes and pickups",
+                    text="Routes, items and warps",
                     invert_checkbox=True,
                 )
+            if s.ad_car:
+                r = l.row(align=True)
+                r.menu("AD_MT_items", text="Add item", icon="ADD")
+                button(r, "TELEPORT", "Add teleporter", "ADD")
+                ob = ctx.object
+                if ob and "ad_tele" in ob:
+                    l.label(text="Rotate: the way you come out" if ob["ad_end"] else "Scale: how big it is")
+                elif ob and "ad_warp" in ob:
+                    l.label(text="Where it puts you" if ob["ad_end"] else "Move it, or X to remove the warp")
         elif not s.get("ad_demo") and not s.get("ad_source"):
             l.prop(s, "ad_disc", text="")
             button(l, "COURSE", "Create practice course", "ADD")
@@ -2135,7 +2332,7 @@ def set_game(_, value):
     _game_path = value
 
 
-classes = (AD_Action, AD_Level, AD_Keep, AD_Rename, AD_LevelMenu, AD_Drive, AD_Play, AD_Panel)
+classes = (AD_Action, AD_Level, AD_Keep, AD_Rename, AD_LevelMenu, AD_ItemMenu, AD_Drive, AD_Play, AD_Panel)
 keys = []
 
 
